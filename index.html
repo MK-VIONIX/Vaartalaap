@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vaartalaap</title>
+</head>
+<body>
+    <h1>Vaartalaap</h1>
+    
+    <div>
+        <label for="ws-url">WebSocket URL:</label>
+        <input type="text" id="ws-url" value="ws://192.168.31.210:8081" size="30">
+        <button id="btn-connect">Connect</button>
+        <button id="btn-disconnect" disabled>Disconnect</button>
+    </div>
+    
+    <p>Status: <span id="connection-status">Disconnected</span></p>
+    
+    <div>
+        <textarea id="chat-log" rows="15" cols="60" readonly style="resize: none;"></textarea>
+    </div>
+    
+    <br>
+    
+    <div>
+        <input type="text" id="message-input" size="50" placeholder="Type a message..." disabled>
+        <button id="btn-send" disabled>Send</button>
+    </div>
+
+    <script>
+        
+        const SHARED_KEY_STR = "Mohitchatserver";
+        const FIXED_IV = new Uint8Array([
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+        ]);
+
+        let cryptoKey = null;
+        let socket = null;
+
+        
+        function arrayBufferToBase64(buffer) {
+            let binary = '';
+            const bytes = new Uint8Array(buffer);
+            const len = bytes.byteLength;
+            for (let i = 0; i < len; i++) {
+                binary += String.fromCharCode(bytes[i]);
+            }
+            return window.btoa(binary);
+        }
+
+        
+        function base64ToArrayBuffer(base64) {
+            const binary_string = window.atob(base64);
+            const len = binary_string.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+                bytes[i] = binary_string.charCodeAt(i);
+            }
+            return bytes.buffer;
+        }
+
+       
+        async function initCrypto() {
+            try {
+                
+                const keyBytes = new Uint8Array(16);
+                const encoder = new TextEncoder();
+                const encodedKey = encoder.encode(SHARED_KEY_STR);
+                keyBytes.set(encodedKey.subarray(0, 16));
+
+                cryptoKey = await window.crypto.subtle.importKey(
+                    "raw",
+                    keyBytes,
+                    { name: "AES-CBC" },
+                    false,
+                    ["encrypt", "decrypt"]
+                );
+                console.log("Crypto initialized successfully.");
+            } catch (e) {
+                console.error("Failed to initialize cryptography:", e);
+                appendLog("System: Cryptography initialization failed!");
+            }
+        }
+
+        
+        async function encryptText(plaintext) {
+            if (!cryptoKey) return "";
+            const encoder = new TextEncoder();
+            const plaintextBytes = encoder.encode(plaintext);
+            
+            
+            const ciphertextBuffer = await window.crypto.subtle.encrypt(
+                { name: "AES-CBC", iv: FIXED_IV },
+                cryptoKey,
+                plaintextBytes
+            );
+            return arrayBufferToBase64(ciphertextBuffer);
+        }
+
+       
+        async function decryptText(base64Ciphertext) {
+            if (!cryptoKey) return "[Key Uninitialized]";
+            try {
+                const ciphertextBytes = base64ToArrayBuffer(base64Ciphertext);
+                const decryptedBuffer = await window.crypto.subtle.decrypt(
+                    { name: "AES-CBC", iv: FIXED_IV },
+                    cryptoKey,
+                    ciphertextBytes
+                );
+                const decoder = new TextDecoder();
+                return decoder.decode(decryptedBuffer);
+            } catch (e) {
+                console.error("Decryption failed:", e);
+                return "[Decryption Error]";
+            }
+        }
+
+       
+        function appendLog(message) {
+            const chatLog = document.getElementById("chat-log");
+            chatLog.value += message + "\n";
+            chatLog.scrollTop = chatLog.scrollHeight; 
+        }
+
+        
+        function updateUIState(connected) {
+            document.getElementById("btn-connect").disabled = connected;
+            document.getElementById("ws-url").disabled = connected;
+            document.getElementById("btn-disconnect").disabled = !connected;
+            document.getElementById("message-input").disabled = !connected;
+            document.getElementById("btn-send").disabled = !connected;
+            
+            const statusLabel = document.getElementById("connection-status");
+            if (connected) {
+                statusLabel.innerText = "Connected";
+                statusLabel.style.fontWeight = "bold";
+            } else {
+                statusLabel.innerText = "Disconnected";
+                statusLabel.style.fontWeight = "normal";
+            }
+        }
+
+       
+        function connect() {
+            const url = document.getElementById("ws-url").value;
+            appendLog("System: Connecting to " + url + "...");
+            
+            try {
+                socket = new WebSocket(url);
+            } catch (e) {
+                appendLog("System: Connection failed: " + e.message);
+                return;
+            }
+
+            socket.onopen = function() {
+                appendLog("System: Connected to bridge.");
+                updateUIState(true);
+                document.getElementById("message-input").focus();
+            };
+
+            socket.onmessage = async function(event) {
+                
+                const encryptedMessage = event.data;
+                const decryptedMessage = await decryptText(encryptedMessage);
+                appendLog("Friend: " + decryptedMessage);
+            };
+
+            socket.onclose = function(event) {
+                appendLog("System: Disconnected from bridge (Code: " + event.code + ").");
+                updateUIState(false);
+                socket = null;
+            };
+
+            socket.onerror = function(error) {
+                appendLog("System: WebSocket Error occurred.");
+                console.error(error);
+            };
+        }
+
+        
+        function disconnect() {
+            if (socket) {
+                socket.close();
+            }
+        }
+
+        
+        async function sendMessage() {
+            const input = document.getElementById("message-input");
+            const message = input.value.trim();
+            if (message === "" || !socket) return;
+
+            if (message === "exit") {
+                disconnect();
+                input.value = "";
+                return;
+            }
+
+            try {
+                const encrypted = await encryptText(message);
+                socket.send(encrypted);
+                appendLog("You: " + message);
+                input.value = "";
+                input.focus();
+            } catch (e) {
+                appendLog("System: Error sending message.");
+                console.error(e);
+            }
+        }
+
+        
+        document.getElementById("btn-connect").addEventListener("click", connect);
+        document.getElementById("btn-disconnect").addEventListener("click", disconnect);
+        document.getElementById("btn-send").addEventListener("click", sendMessage);
+        
+        document.getElementById("message-input").addEventListener("keypress", function(event) {
+            if (event.key === "Enter") {
+                sendMessage();
+            }
+        });
+
+        
+        window.addEventListener("load", () => {
+            initCrypto();
+            const host = window.location.hostname || "192.168.31.210";
+            document.getElementById("ws-url").value = "ws://" + host + ":8081";
+        });
+    </script>
+</body>
+</html>
